@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+.venv/
+*.zip
+*.wav
+*.onnx
+*.onnx.json
+# private data
+*.vcf
+.julia_contacts.json
+.julia_notes.txt
+.env

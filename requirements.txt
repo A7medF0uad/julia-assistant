@@ -1,0 +1,5 @@
+# Main environment. faster-whisper and piper-tts live in their own environment (see README).
+SpeechRecognition
+PyAudio
+edge-tts
+pyttsx3
