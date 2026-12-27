@@ -10,3 +10,4 @@ __pycache__/
 .julia_contacts.json
 .julia_notes.txt
 .env
+.vscode

@@ -14,7 +14,6 @@ import shutil
 import subprocess
 from pathlib import Path
 
-# Optional spoken names, e.g. {"mom": "ماما", "ali": "Ali Hassan FCDS"}
 ALIASES = Path.home() / ".julia_contacts.json"
 WHATSAPP_CALL = "vnd.android.cursor.item/vnd.com.whatsapp.voip.call"
 
