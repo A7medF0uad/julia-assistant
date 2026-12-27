@@ -4,6 +4,11 @@ Julia is a Python voice and keyboard assistant for Omarchy (Arch Linux + Hyprlan
 closes apps, types what you dictate, locks your screen, runs terminal commands after you confirm,
 calls contacts through your Android phone and answers questions with a local AI model.
 
+## Screenshots
+![Julia's edge glow and caption](docs/glow.png)
+
+![A voice conversation with Julia](docs/demo.png)
+
 ## Contents
 1. [How it works](#how-it-works)
 2. [julia.py vs assistant.py](#juliapy-vs-assistantpy)
@@ -52,8 +57,8 @@ Typed commands skip steps 1 and 2.
         portaudio mpv wtype wl-clipboard espeak-ng libnotify
 
 ### Step 2: get the code and Python packages
-    git clone <TODO: your repository URL>
-    cd <TODO: repository folder>
+    git clone https://github.com/A7medF0uad/julia-assistant.git
+    cd julia-assistant
     pip install -r requirements.txt
 
 ### Step 3: offline voice and recognition (optional)
@@ -195,4 +200,4 @@ This is a personal project. The unit tests do not prove that the microphone, scr
 control or phone calls work on your machine.
 
 ## License
-TODO: choose a license.
+MIT. See [LICENSE](LICENSE).
