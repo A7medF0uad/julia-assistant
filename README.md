@@ -198,6 +198,3 @@ A call is confirmed first if the name is only a partial match or you did not say
 ## Status
 This is a personal project. The unit tests do not prove that the microphone, screen lock, window
 control or phone calls work on your machine.
-
-## License
-MIT. See [LICENSE](LICENSE).
