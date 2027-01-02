@@ -105,6 +105,21 @@ class TestJuliaRouting(unittest.TestCase):
                 self.julia.handle("voice", said)
         self.assertEqual([c.args[0] for c in delete.call_args_list], [1, 3, 2])
 
+    def test_shutdown_by_voice_needs_her_name(self) -> None:
+        with patch.object(a, "close_laptop") as off:
+            self.julia.handle("voice", "Julia shut down")
+            for said in ("confirm", "yes"):
+                self.julia.handle("voice", said)
+            off.assert_not_called()
+            self.assertFalse(self.julia.handle("voice", "Julia, confirm."))
+        off.assert_called_once_with()
+
+    def test_show_terminal_only_in_background(self) -> None:
+        with patch.object(j, "show_terminal") as show:
+            self.julia.handle("voice", "Julia show your terminal")
+            self.julia.handle("voice", "Julia show output")
+        self.assertEqual(show.call_count, 2)
+
     def test_julia_shutdown_confirmation_flow(self) -> None:
         with patch.object(a, "speak"):
             self.assertTrue(self.julia.handle("keyboard", "close laptop"))

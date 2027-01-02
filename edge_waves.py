@@ -141,7 +141,17 @@ def run(demo: bool) -> None:
     def read_commands() -> None:
         for line in sys.stdin:
             line = line.strip()
-            if line.startswith("heard:"):
+            if line == "hide":
+                state.update(mode="idle", hold=0.0, heard="", fade=0.0)
+            elif line.startswith("live:"):
+                try:
+                    state["heard"] = json.loads(line[5:])
+                except ValueError:
+                    continue
+                # Already "typed", so new words appear as soon as they are recognized.
+                state["heard_at"] = time.monotonic() - len(state["heard"]) / 35
+                state["hold"] = time.monotonic() + 2
+            elif line.startswith("heard:"):
                 try:
                     state["heard"] = json.loads(line[6:])
                 except ValueError:

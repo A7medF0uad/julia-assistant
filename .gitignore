@@ -1,13 +1,12 @@
 __pycache__/
 *.pyc
-.venv/
+*.bak
 *.zip
 *.wav
 *.onnx
 *.onnx.json
+.venv/
+.env
 # private data
 *.vcf
-.julia_contacts.json
-.julia_notes.txt
-.env
-.vscode
+.julia_*

@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import threading
 import time
@@ -13,7 +14,15 @@ from datetime import datetime
 from pathlib import Path
 
 import assistant as a
+import extras
+import media
+import messaging
+import modes
+import reader
+import skills
+import tools
 import phone
+import personality
 
 CITY = os.getenv("JULIA_CITY", "Alexandria")
 MODEL = os.getenv("JULIA_MODEL", "llama3.2:1b")
@@ -36,12 +45,14 @@ _speak = a.speak
 
 def speak(message: str) -> None:
     with _lock:
-        _speak(message)
+        _speak(personality.humanize(message))
 
 
 a.speak = speak
 a.HELP = ("Try: status, weather, briefing, set a timer for 5 minutes, note buy milk, "
-          "read my notes, copy <text>, refresh apps, GG (lock), close laptop, open Firefox, or ask me a question.")
+          "read my notes, summarize selection, focus <app>, screenshot, record screen, "
+          "voice note, add task, calculate, copy <text>, refresh apps, GG (lock), "
+          "close laptop, open Firefox, or ask me a question.")
 
 
 def weather() -> str:
@@ -88,6 +99,7 @@ def insert_text(text: str) -> bool:
         return False
 
 
+COMMAND_LIMIT = 60  # seconds
 TERMINALS = ("ghostty", "alacritty", "kitty", "foot")
 COUNTS = {"one": 1, "two": 2, "to": 2, "too": 2, "three": 3, "four": 4, "for": 4, "five": 5,
           "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10}
@@ -118,18 +130,22 @@ def delete_words(count: int) -> bool:
 
 def run_shell_command(command: str) -> None:
     try:
-        result = subprocess.run(
+        process = subprocess.Popen(
             command, shell=True, text=True, errors="replace",
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            stdin=subprocess.DEVNULL, timeout=60,
+            stdin=subprocess.DEVNULL, start_new_session=True,
         )
-    except subprocess.TimeoutExpired:
-        a.speak("The command ran for over a minute, so I stopped it.")
-        return
+        try:
+            stdout, _ = process.communicate(timeout=COMMAND_LIMIT)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.communicate()
+            a.speak("The command ran too long, so I stopped it.")
+            return
     except OSError as error:
         a.speak(f"I couldn't run that command: {error}")
         return
-    output = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", result.stdout).strip()
+    output = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", stdout).strip()
     if output:
         print(output)
     spoken = "\n".join(output.splitlines()[:5])[:300]
@@ -137,7 +153,7 @@ def run_shell_command(command: str) -> None:
         spoken = "There was no output."
     elif spoken != output:
         spoken += "\nThe rest is on screen."
-    a.speak(f"Exit code {result.returncode}. {spoken}")
+    a.speak(f"Exit code {process.returncode}. {spoken}")
 
 
 a.run_shell_command = run_shell_command
@@ -162,7 +178,8 @@ def warm_up() -> None:
 
 # Ways speech recognition may write her name. Add any you see after "You (voice):".
 NAMES = ("julia", "julie", "julio", "juliet", "julian", "juliya", "jullia", "julya",
-         "julias", "junior", "yulia", "giulia", "jolia", "joolia", "julea")
+         "julias", "yulia", "giulia", "jolia", "joolia", "julea","John","June","dummy",
+         "dumb","idiot","Joel","Julius","Julien","jewel","Juliette")
 
 
 def fix_name(text: str) -> str:
@@ -180,6 +197,139 @@ def fix_name(text: str) -> str:
     return fixed
 
 
+def open_path(name: str, folders: bool) -> None:
+    kind = "folder" if folders else "file"
+    found = media.find_paths(name, folders)
+    if not found:
+        a.speak(f"I couldn't find a {kind} called {name}.")
+        return
+    opener = "nautilus" if folders and shutil.which("nautilus") else "xdg-open"
+    if not a._launch([opener, str(found[0])]):
+        a.speak(f"I couldn't open that {kind}.")
+        return
+    if len(found) > 1:
+        print("Also found:", *found[1:6], sep="\n  ")
+    a.speak(f"Opening {found[0].name}.")
+
+
+def play_music(query: str, shuffle: bool = False) -> None:
+    songs = media.find_songs(query)
+    if not songs:
+        every = media.all_songs()
+        print(f"Songs in {media.music_dir()}: {len(every)}")
+        for song in every[:20]:
+            print("  ", song.name)
+        a.speak(f"I couldn't find {query}." if every else "Your cliamp folder has no audio files.")
+    elif media.play(songs, shuffle or len(songs) > 1 and media.normalize(query) in media.ANY_SONG,
+                    a._launch):
+        a.speak(f"Playing {songs[0].stem}." if len(songs) == 1 else f"Playing {len(songs)} songs.")
+    else:
+        a.speak("I couldn't start cliamp.")
+
+
+LOG = ["journalctl", "--user", "-u", "julia.service", "-n", "100", "-f", "-o", "cat"]
+
+
+def show_terminal() -> None:
+    """Open a terminal that follows what Julia prints in the background."""
+    if os.getenv("JULIA_BACKGROUND") != "1":
+        a.speak("I'm already running in your terminal.")
+    elif a._launch(["xdg-terminal-exec", *LOG]):
+        a.speak("Here is my terminal.")
+    else:
+        a.speak("I couldn't open a terminal.")
+
+
+def hide_terminal() -> None:
+    closed = subprocess.run(["pkill", "-f", "^journalctl --user -u julia.service"]).returncode == 0
+    a.speak("Terminal closed." if closed else "My terminal isn't open.")
+
+
+def read_aloud(what: str) -> None:
+    """Read a selection, the clipboard or the focused window."""
+    a.set_waves("hide")  # keep the glow and captions out of the screenshot
+    time.sleep(0.4)
+    try:
+        parts = reader.chunks(getattr(reader, what)())
+    except reader.ReadError as error:
+        a.speak(str(error))
+        return
+    if not parts:
+        a.speak("Nothing is selected." if what == "selection" else "I couldn't find any text.")
+        return
+    online = a.neural_speak
+    if os.getenv("JULIA_READ_ONLINE") != "1":
+        a.neural_speak = lambda message: False  # keep screen contents on this laptop
+    stops = a.stop_count
+    try:
+        for part in parts:
+            if a.stop_count != stops:
+                break  # you said no or stop
+            a.speak(part)
+    finally:
+        a.neural_speak = online
+
+
+def summarize_selection(source: str = "selection") -> None:
+    """Summarize selected (or clipboard) text via Ollama and speak it in chunks."""
+    if source not in ("selection", "clipboard"):
+        source = "selection"
+    a.set_waves("hide")
+    time.sleep(0.4)
+    try:
+        raw = getattr(reader, source)()
+    except reader.ReadError as error:
+        a.speak(str(error))
+        return
+    raw = " ".join(raw.split()).strip()
+    if not raw:
+        a.speak("Nothing is selected." if source == "selection" else "Your clipboard is empty.")
+        return
+
+    prompt = (
+        "Summarize the following text concisely in 2 to 4 short spoken sentences. "
+        "No bullet points, no markdown, no preamble.\n\n" + raw[:4000]
+    )
+    request = ollama_request("chat", {
+        "model": MODEL,
+        "stream": False,
+        "keep_alive": KEEP_ALIVE,
+        "messages": [{"role": "user", "content": prompt}],
+        "options": {"num_predict": 140, "num_ctx": 2048},
+    })
+    try:
+        with urllib.request.urlopen(request, timeout=90) as reply:
+            summary = json.loads(reply.read().decode())["message"]["content"].strip()
+    except (OSError, KeyError, ValueError):
+        a.speak("My local brain is offline. Start Ollama and pull the model.")
+        return
+
+    if not summary:
+        a.speak("I couldn't summarize that.")
+        return
+
+    print(f"Summary:\n{summary}")
+    stops = a.stop_count
+    for part in reader.chunks(summary):
+        if a.stop_count != stops:
+            break
+        a.speak(part)
+
+
+TEXT_MODE = {"text", "textmode", "text mood", "text mode", "text bar", "open text mode", "show text bar"}
+
+
+def open_textbar() -> subprocess.Popen | None:
+    python = a.waves_python()
+    if python is None:
+        return None
+    try:
+        return subprocess.Popen([python, str(Path(__file__).with_name("textbar.py"))],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    except OSError:
+        return None
+
+
 class Julia(a.Assistant):
     def __init__(self) -> None:
         super().__init__()
@@ -187,12 +337,12 @@ class Julia(a.Assistant):
         self.asked_at = 0.0
         self.named = True  # was her name said (or the command typed)?
         self.pending_call: tuple[str, str, str, float] | None = None
+        self.draft_at: float | None = None  # a WhatsApp message waiting for "send"
 
     def ask_model(self, question: str) -> None:
         """Stream the answer and speak each sentence as soon as it is complete."""
         self.history.append({"role": "user", "content": question})
-        system = {"role": "system", "content":
-                  "You are Julia, a concise assistant. Answer in one or two short sentences."}
+        system = {"role": "system", "content": personality.system_prompt()}
         request = ollama_request("chat", {
             "model": MODEL, "stream": True, "keep_alive": KEEP_ALIVE,
             "messages": [system, *self.history[-5:]],
@@ -225,6 +375,8 @@ class Julia(a.Assistant):
         text = command.strip()
         if source == "voice":
             text = fix_name(text)
+            if skills.paused() and "wake up" not in text.lower():
+                return True
         if self.pending_action == "shutdown":
             return super().handle(source, text)
 
@@ -248,10 +400,16 @@ class Julia(a.Assistant):
         self.named = source != "voice" or bool(match)
         if not self.named:
             # Too common in normal talk to quit on; fillers would just be noise.
-            if NEED_NAME or phrase in {"stop", "quit", "exit", "bye"}:
+            if NEED_NAME or modes.needs_name() or phrase in {"stop", "quit", "exit", "bye"}:
                 return True
             if phrase in FILLER and self.pending_call is None:
                 return True
+        if not self.named and tools.recording_voice() and phrase not in tools.STOP_VOICE:
+            return True  # you're dictating a voice note, not giving commands
+        if (not self.named and phrase not in media.CONTROLS
+                and phrase not in tools.CONTROL_PHRASES and media.playing()):
+            print("(Music is playing: say Julia first.)")
+            return True  # otherwise lyrics would run commands
         if match:
             text = text[match.end():].strip()
             if not text:
@@ -260,6 +418,9 @@ class Julia(a.Assistant):
 
         clean = text.rstrip(".!?")
         key = clean.lower()
+
+        if key in TEXT_MODE:
+            return self.text_mode()
 
         if self.pending_call:
             app, name, value, asked = self.pending_call
@@ -292,6 +453,33 @@ class Julia(a.Assistant):
                 a.speak("I couldn't type that. Check that wtype is installed.")
             return True
 
+        if re.fullmatch(r"(?:show|open)(?: me)?(?: your| the| julias| julia's)? (?:terminal(?: output)?|output|logs?)", key) \
+                and (key != "open terminal" and key != "open the terminal"):
+            show_terminal()
+            return True
+        if re.fullmatch(r"(?:hide|close)(?: your| julias| julia's) (?:terminal|output|logs?)|hide (?:the )?(?:terminal|output|logs?)", key):
+            hide_terminal()
+            return True
+        if key in {"send", "send it", "send the message"}:
+            self.send_draft()
+            return True
+        if self.draft_at and key in {"cancel", "don't send", "do not send"}:
+            self.draft_at = None
+            a.speak("I won't send it. The text is still in the chat box.")
+            return True
+        if m := messaging.REQUEST.fullmatch(text):
+            self.draft_message(m[1], m[2])
+            return True
+
+        if extras.handle(self, clean):
+            return True
+        if modes.handle(clean):
+            return True
+        if skills.handle(self, clean):
+            return True
+        if tools.handle(clean):
+            return True
+
         if m := re.match(r"call\s+(.+?)(?:\s+(?:on|via|using)\s+(?:the\s+|my\s+)?(phone|sim|whats ?app))?$",
                          clean, re.I):
             app = "whatsapp" if m[2] and "what" in m[2].lower() else "phone"
@@ -302,6 +490,38 @@ class Julia(a.Assistant):
                 phone.hang_up()
             except phone.PhoneError as error:
                 a.speak(str(error))
+            return True
+
+        if re.fullmatch(r"read (?:the )?(?:selection|selected(?: text)?|highlighted(?: text)?)", key):
+            read_aloud("selection")
+            return True
+        if re.fullmatch(r"read (?:my |the )?clipboard", key):
+            read_aloud("clipboard")
+            return True
+        if re.fullmatch(r"read(?: this| it| that)?(?: page| window| screen)?|read (?:the |my )(?:page|window|screen)", key):
+            read_aloud("window")
+            return True
+        if re.fullmatch(r"(?:summarize|tldr|tl dr)(?: (?:the )?(?:selection|selected(?: text)?|highlighted(?: text)?))?", key):
+            summarize_selection("selection")
+            return True
+        if re.fullmatch(r"(?:summarize|tldr|tl dr) (?:my |the )?clipboard", key):
+            summarize_selection("clipboard")
+            return True
+        if key in media.CONTROLS:
+            if not media.control(media.CONTROLS[key]):
+                a.speak("No music is playing.")
+            return True
+        if m := re.match(r"(play|shuffle)(?:\s+(.*))?$", clean, re.I):
+            query = re.sub(r"^(?:the\s+)?(?:song|track)\s+", "", m[2] or "", flags=re.I)
+            play_music(query, shuffle=m[1].lower() == "shuffle")
+            return True
+        if key not in a.DEFAULT_APPS and (m := re.match(
+                r"open (?:the |my )?(?:hidden )?(folder|directory|file) (?:called |named )?(.+)$",
+                clean, re.I)):
+            open_path(m[2], folders=m[1].lower() != "file")
+            return True
+        if m := re.match(r"open (?:the |my )?(?:hidden )?(.+?) (folder|directory)$", clean, re.I):
+            open_path(m[1], folders=True)
             return True
 
         if key in {"status", "system status"}:
@@ -346,8 +566,10 @@ class Julia(a.Assistant):
             self.asked_at = time.monotonic()
         elif self.is_builtin(key):
             return super().handle(source, text)
-        else:
+        elif self.named or re.match(r"(what|who|why|how|when|where|is|are|can|could|do|does|tell me|explain)\b", key):
             self.ask_model(text)
+        else:
+            print(f"(Not a command: {text!r}. Say Julia first to chat.)")
         return True
 
     def start_call(self, app: str, name: str, value: str) -> None:
@@ -373,6 +595,65 @@ class Julia(a.Assistant):
         except phone.PhoneError as error:
             a.speak(str(error))
 
+    def draft_message(self, said: str, message: str) -> None:
+        self.draft_at = None
+        try:
+            _, matches = phone.find(said, phone.contacts("phone"))
+        except phone.PhoneError as error:
+            a.speak(str(error))
+            return
+        if not matches:
+            a.speak(f"I couldn't find {said} in your contacts.")
+        elif len({value for _, value in matches}) > 1:
+            names = ", ".join(f"{n} {v[-4:]}" for n, v in matches[:5])
+            a.speak(f"I found several: {names}. Be more specific.")
+        elif not messaging.open_draft(matches[0][1], message, a._launch):
+            a.speak("I couldn't open WhatsApp.")
+        else:
+            self.draft_at = time.monotonic()
+            a.speak(f"Draft for {matches[0][0]}. Check it, then say Julia send.")
+
+    def send_draft(self) -> None:
+        if not self.named:
+            print("(Say Julia send.)")
+        elif self.draft_at is None or time.monotonic() - self.draft_at > 120:
+            self.draft_at = None
+            a.speak("There's no message waiting to be sent.")
+        elif problem := messaging.press_send():
+            a.speak(problem)
+        else:
+            self.draft_at = None
+            a.speak("Sent.")
+
+    def text_mode(self) -> bool:
+        """Run typed commands until Esc. Returns False if one of them quits."""
+        bar = open_textbar()
+        if bar is None:
+            a.speak("I couldn't open the text bar.")
+            return True
+        shown = 0
+        try:
+            while line := bar.stdout.readline():  # empty once Esc closes the bar
+                shown += 1
+                typed = line.strip()
+                time.sleep(0.2)  # let your window get the keyboard back
+                if typed.lower().rstrip(".") not in TEXT_MODE:
+                    if not self.handle("keyboard", typed):
+                        return False
+                bar.stdin.write("show\n")
+                bar.stdin.flush()
+        except OSError:
+            pass
+        finally:
+            try:
+                bar.stdin.close()  # tells the bar to close
+                bar.wait(timeout=3)
+            except (OSError, subprocess.TimeoutExpired):
+                bar.kill()
+        if not shown and bar.returncode:
+            a.speak("I couldn't open the text bar.")
+        return True
+
     def confirm(self, source: str, text: str) -> bool:
         key = " ".join(re.sub(r"[^a-z ]", " ", text.lower()).split())
         if source == "voice":
@@ -392,7 +673,7 @@ class Julia(a.Assistant):
     @staticmethod
     def is_builtin(key: str) -> bool:
         return bool(re.match(
-            r"(run command |search (?:google )?for |google |(?:open|launch|start) (?:app )?.+|list apps$|close (?:app )?.+|quit |kill )"
+            r"(run command |search (?:google )?for |google |(?:open|launch|start|focus|switch to|bring up) (?:app |the )?.+|list apps$|close (?:app )?.+|quit |kill )"
             r"|(gg|g g|gee gee|jeejee|gigi|lock laptop|lock screen|close laptop|shut down laptop|shutdown laptop|turn off laptop|power off laptop|shut down|power off)$"
             r"|(open (vs ?code|visual studio code|youtube)$)"
             r"|(quit|exit|stop|goodbye|good bye|bye|help|help me|time|the time|what time is it)$"
@@ -400,6 +681,17 @@ class Julia(a.Assistant):
 
 
 if __name__ == "__main__":
+    import fcntl
+    import sys
+
+    lock = open(Path.home() / ".julia.lock", "w")  # stays locked while she runs
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit("Julia is already running. Stop her with: systemctl --user stop julia")
     a.Assistant = Julia
     threading.Thread(target=warm_up, daemon=True).start()
+    startup = threading.Timer(3, extras.start)
+    startup.daemon = True
+    startup.start()
     a.main()

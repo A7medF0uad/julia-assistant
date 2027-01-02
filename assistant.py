@@ -7,6 +7,8 @@ Say "help" to hear the available commands, or "quit" to stop.
 from __future__ import annotations
 
 import argparse
+import array
+import collections
 import asyncio
 import configparser
 import difflib
@@ -18,6 +20,7 @@ import queue
 import re
 import shlex
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -253,16 +256,49 @@ def local_voice():
         return None
 
 
+_edge_down_until = 0.0
+
+
+async def _stream_voice(message: str, process: subprocess.Popen) -> None:
+    """Feed the player while the audio is still downloading."""
+    voice = edge_tts.Communicate(message, voice="en-US-JennyNeural",
+                                 rate=f"{round((SPEED - 1) * 100):+d}%", pitch="-2Hz")
+    chunks = voice.stream().__aiter__()
+    while True:
+        try:
+            chunk = await asyncio.wait_for(chunks.__anext__(), timeout=12)
+        except StopAsyncIteration:
+            return
+        if chunk["type"] == "audio":
+            process.stdin.write(chunk["data"])
+            process.stdin.flush()
+
+
 def neural_speak(message: str) -> bool:
-    if edge_tts is None or not find_player() or find_player()[0] == "aplay":
+    global _player_process, _edge_down_until
+    player = find_player()
+    # After a failure, use the local voice for a minute instead of waiting again.
+    if edge_tts is None or not player or player[0] == "aplay" or time.monotonic() < _edge_down_until:
         return False
-    path = Path(WORK_DIR.name) / "reply.mp3"
+    if stop_count != _speech_stops:
+        return True
     try:
-        voice = edge_tts.Communicate(message, voice="en-US-JennyNeural", rate=f"{round((SPEED - 1) * 100):+d}%", pitch="-2Hz")
-        asyncio.run(asyncio.wait_for(voice.save(str(path)), timeout=10))
-        return play(path)
+        process = subprocess.Popen([*player, "-"], stdin=subprocess.PIPE,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        return False
+    _player_process = process
+    try:
+        asyncio.run(_stream_voice(message, process))
+        process.stdin.close()
+        return process.wait(timeout=60) == 0 or stop_count != _speech_stops
     except Exception as error:
-        print(f"(Neural voice unavailable: {error})")
+        process.kill()
+        process.wait()
+        if stop_count != _speech_stops:
+            return True  # you interrupted her; that isn't a failure
+        _edge_down_until = time.monotonic() + 60
+        print(f"(Neural voice unavailable: {error!r})")
         return False
 
 
@@ -325,7 +361,66 @@ _stt: subprocess.Popen | None = None
 _google_down_until = 0.0
 
 
-def offline_transcribe(wav: bytes) -> str | None:
+_stt_lock = threading.Lock()
+
+
+class Tee:
+    """Wrap the microphone stream and keep a copy of what's being recorded."""
+
+    def __init__(self, stream) -> None:
+        self.stream = stream
+        self.chunks: collections.deque = collections.deque(maxlen=900)  # about 20 s
+        self.active, self.turn, self.shown = False, 0, False
+
+    def read(self, size):
+        data = self.stream.read(size)
+        if self.active:
+            self.chunks.append(data)
+        return data
+
+    def start(self) -> None:
+        self.chunks.clear()
+        self.turn, self.active, self.shown = self.turn + 1, True, False
+
+    def __getattr__(self, name):
+        return getattr(self.stream, name)
+
+
+def loud(chunk: bytes, threshold: float) -> bool:
+    samples = array.array("h", chunk[:len(chunk) // 2 * 2])
+    return bool(samples) and math.sqrt(sum(s * s for s in samples) / len(samples)) > threshold
+
+
+def live_captions(tee: Tee, recognizer, rate: int, width: int, closed: threading.Event) -> None:
+    """While you talk, recognize what has been said so far and show it."""
+    while not closed.wait(0.7):
+        turn, chunks = tee.turn, list(tee.chunks)
+        if not tee.active or not any(loud(c, recognizer.energy_threshold) for c in chunks[-40:]):
+            continue
+        wav = sr.AudioData(b"".join(chunks), rate, width).get_wav_data(
+            convert_rate=16000, convert_width=2)
+        text = offline_transcribe(wav, wait=False)
+        if text and tee.active and tee.turn == turn:
+            tee.shown = True
+            set_waves("live:" + json.dumps(text))
+
+
+def live_available() -> bool:
+    return (os.getenv("JULIA_LIVE") != "0" and _waves is not None
+            and (PIPER_DIR / "bin/python").exists())
+
+
+def offline_transcribe(wav: bytes, wait: bool = True) -> str | None:
+    """One recognition at a time. With wait=False, skip if the recognizer is busy."""
+    if not _stt_lock.acquire(blocking=wait):
+        return None
+    try:
+        return _whisper(wav)
+    finally:
+        _stt_lock.release()
+
+
+def _whisper(wav: bytes) -> str | None:
     """Recognize speech with local Whisper. Returns None if it isn't installed."""
     global _stt
     python, script = PIPER_DIR / "bin/python", Path(__file__).with_name("stt_worker.py")
@@ -352,7 +447,7 @@ def transcribe(recognize_google, audio, request_error) -> str:
     if os.getenv("JULIA_STT") != "offline" and time.monotonic() >= _google_down_until:
         try:
             return recognize_google(audio)
-        except request_error as error:
+        except (request_error, OSError) as error:
             failure = error
             _google_down_until = time.monotonic() + 60  # don't retry on every phrase
     text = offline_transcribe(audio.get_wav_data(convert_rate=16000, convert_width=2))
@@ -383,6 +478,8 @@ def microphone_worker(commands: queue.Queue) -> None:
 
     recognizer = sr.Recognizer()
     recognizer.operation_timeout = 8
+    recognizer.pause_threshold = 1.0  # silence that ends your sentence (default 0.8)
+    recognizer.non_speaking_duration = 0.35
     wait_timeout_error = getattr(sr, "WaitTimeoutError")
     unknown_value_error = getattr(sr, "UnknownValueError")
     request_error = getattr(sr, "RequestError")
@@ -400,6 +497,7 @@ def microphone_worker(commands: queue.Queue) -> None:
                 continue
             if paused:
                 paused = False
+                time.sleep(3.2)
                 print("(Unlocked: listening again.)")
                 speak("Welcome back Master!")
             # Leaving this block closes the microphone.
@@ -408,6 +506,11 @@ def microphone_worker(commands: queue.Queue) -> None:
                     recognizer.adjust_for_ambient_noise(source, duration=0.5)
                     calibrated = True
                 need_beep = True
+                tee, closed = None, threading.Event()
+                if live_available():
+                    tee = source.stream = Tee(source.stream)
+                    threading.Thread(target=live_captions, daemon=True, args=(
+                        tee, recognizer, source.SAMPLE_RATE, source.SAMPLE_WIDTH, closed)).start()
                 while not screen_locked():
                     if speaking.is_set():
                         need_beep = True
@@ -425,7 +528,13 @@ def microphone_worker(commands: queue.Queue) -> None:
                         need_beep = False
                     before = speech_id
                     try:
-                        audio = recognizer.listen(source, timeout=5, phrase_time_limit=20)
+                        if tee:
+                            tee.start()
+                        try:
+                            audio = recognizer.listen(source, timeout=5, phrase_time_limit=20)
+                        finally:
+                            if tee:
+                                tee.active = False
                         if speaking.is_set() or speech_id != before:
                             continue
                         set_waves("idle")
@@ -441,12 +550,17 @@ def microphone_worker(commands: queue.Queue) -> None:
                         continue
                     if phrase and speech_id == before:
                         print(f"You (voice): {phrase}")
-                        set_waves("heard:" + json.dumps(phrase))
+                        kind = "live:" if tee and tee.shown else "heard:"
+                        set_waves(kind + json.dumps(phrase))
                         commands.put(("voice", phrase))
                         need_beep = True
                         time.sleep(0.2)
+                closed.set()
     except (AttributeError, OSError) as error:
         print(f"(Microphone unavailable: {error}. Typing still works.)")
+        if isinstance(error, OSError):
+            time.sleep(5)
+            threading.Thread(target=microphone_worker, args=(commands,), daemon=True).start()
 
 
 # ---------------------------------------------------------------- desktop apps (XDG / Omarchy)
@@ -539,6 +653,7 @@ APP_ALIASES = {
     "vscode": "visual studio code",
     "chrome": "google chrome",
     "music": "cliamp",
+    "share": "local send"
 }
 
 
@@ -562,7 +677,7 @@ def _launch(cmd: list[str]) -> bool:
     except OSError:
         return False
     try:
-        return process.wait(timeout=1.5) == 0  # quick exit: did it fail?
+        return process.wait(timeout=0.5) == 0  # quick exit: did it fail?
     except subprocess.TimeoutExpired:
         return True
 
@@ -731,6 +846,50 @@ def close_windows(query: str) -> int:
         return 0
 
 
+def focus_window(query: str) -> bool:
+    """Focus the first matching Hyprland window. Returns True if focused."""
+    if not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") or not shutil.which("hyprctl"):
+        return False
+    norm = _normalize(query)
+    if not norm:
+        return False
+    alias_norm = _normalize(APP_ALIASES.get(norm, norm))
+    mine = _own_processes()
+    try:
+        res = subprocess.run(["hyprctl", "clients", "-j"], capture_output=True, text=True, timeout=5)
+        clients = json.loads(res.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+
+    candidates = []
+    for win in clients:
+        if win.get("pid") in mine or not win.get("address"):
+            continue
+        title = _normalize(str(win.get("title", "")))
+        cls = _normalize(str(win.get("class", "")))
+        init_cls = _normalize(str(win.get("initialClass", "")))
+        if (
+            _window_matches(win, norm)
+            or _window_matches(win, alias_norm)
+            or norm in title or norm in cls or norm in init_cls
+            or alias_norm in title or alias_norm in cls or alias_norm in init_cls
+        ):
+            candidates.append(win)
+    if not candidates:
+        return False
+
+    candidates.sort(key=lambda w: (not w.get("mapped", True), -int(w.get("focusHistoryID", 0) or 0)))
+    addr = candidates[0]["address"]
+    try:
+        out = subprocess.run(
+            ["hyprctl", "dispatch", "focuswindow", f"address:{addr}"],
+            capture_output=True, text=True, timeout=5,
+        ).stdout.strip()
+        return out == "ok"
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def _window_queries(cleaned: str, target: str, app: DesktopApp | None) -> list[str]:
     """Every name a window of this app might use as its class."""
     said = _normalize(cleaned)
@@ -891,7 +1050,7 @@ def run_shell_command(command: str) -> None:
     speak(f"Command finished with exit code {result.returncode}.")
 
 
-HELP = ("Ask for the time, say hello, say GG to lock the laptop, open or close an app, "
+HELP = ("Ask for the time, say hello, say GG to lock the laptop, open, focus, or close an app, "
         "close laptop, open YouTube, open VS Code, open music, search Google, or run command. Say quit to exit.")
 
 
@@ -949,6 +1108,7 @@ class Assistant:
     def __init__(self) -> None:
         self.pending: str | None = None
         self.pending_action: str | None = None
+        self.shutdown_asked = 0.0
 
     def say_goodbye(self) -> bool:
         """Say goodbye and return False, which stops the assistant."""
@@ -963,11 +1123,20 @@ class Assistant:
         key = " ".join(re.sub(r"[^a-z0-9 ]", "", text.lower()).split())
 
         if self.pending_action == "shutdown":
-            if source != "keyboard":
-                print("(Type yes to shut down the laptop, or anything else to cancel.)")
+            if source == "voice":
+                approved = bool(re.fullmatch(r"(?:(?:hey|ok|okay) )?julia (?:yes|confirm)(?: shut ?down)?", key))
+                if not approved and not re.fullmatch(r"(?:julia )?(?:no|cancel)", key):
+                    if time.monotonic() - self.shutdown_asked < 30:
+                        print("(Say Julia confirm to shut down, or Julia cancel.)")
+                        return True
+            else:
+                approved = key in {"yes", "confirm"}
+            if time.monotonic() - self.shutdown_asked >= 30:
+                self.pending_action = None
+                speak("Shutdown confirmation expired.")
                 return True
             self.pending_action = None
-            if key in {"yes", "confirm"}:
+            if approved:
                 close_laptop()
                 return False
             speak("Shutdown cancelled.")
@@ -993,7 +1162,7 @@ class Assistant:
             if lock_laptop():
                 global _lock_sent_at
                 _lock_sent_at = time.monotonic()
-                speak("Good night Master. I'll stop listening until you unlock.")
+                speak("Good night Master. I'll stop listening, until you unlock.")
             return True
 
         if match := re.match(RUN_PATTERN, text, re.I):
@@ -1005,13 +1174,20 @@ class Assistant:
                      "turn off laptop", "power off laptop", "shut down", "power off"}:
             self.pending_action = "shutdown"
             print("About to power off the laptop.")
-            speak("Type yes to confirm shutting down the laptop.")
+            speak("Say Julia confirm, or type yes, to shut down the laptop.")
+            self.shutdown_asked = time.monotonic()
         elif match := re.match(r"(?:search(?:\s+google)?\s+for|google)\s+(.+)", text, re.I):
             query = match[1].rstrip(".!?")
             speak(f"Searching for {query}.")
             webbrowser.open("https://www.google.com/search?q=" + quote_plus(query))
         elif match := re.match(r"(?:close|quit|kill)\s+(?:app\s+)?(.+)", text, re.I):
             close_app(match[1].rstrip(".!?"))
+        elif match := re.match(r"(?:focus|switch to|bring up)\s+(?:the\s+)?(.+)", text, re.I):
+            target = match[1].rstrip(".!?")
+            if focus_window(target):
+                speak(f"Focused {target}.")
+            else:
+                open_app(target)
         elif key in {"open vscode", "open vs code", "open visual studio code"}:
             open_app("code")
         elif key == "open youtube":
@@ -1030,9 +1206,9 @@ class Assistant:
                      "what is the time", "tell me the time"}:
             speak(f"It is {datetime.now():%I:%M %p}.")
         elif set(key.split()) & {"hello", "hi", "hey"}:
-            speak("Hello! What can I do for you Master Billion?")
+            speak("Hello Master! What can I do for you?")
         elif set(key.split()) & {"good morning", "good morning julia", "goodmorning"}:
-            speak("Hello! What can I do for you Master Billion?")
+            speak("Hello Master! What can I do for you?")
 
         else:
             speak("I don't know that one yet. Say help to hear what I can do.")
@@ -1052,11 +1228,14 @@ def main() -> None:
     parser.add_argument("--text", action="store_true", help="keyboard only")
     args = parser.parse_args()
 
+    # "systemctl stop" should still close recorders and temporary files.
+    signal.signal(signal.SIGTERM, lambda *_: shutdown())
     start_waves()
-    speak("Hi Master! I'm Julia. Say help to get started.")
+    speak("Hi Master! How can I help you")
     commands: queue.Queue = queue.Queue()
     listen_notification_reply(commands)
-    threading.Thread(target=keyboard_worker, args=(commands,), daemon=True).start()
+    if os.getenv("JULIA_BACKGROUND") != "1":
+        threading.Thread(target=keyboard_worker, args=(commands,), daemon=True).start()
     if sr is not None and not args.text:
         threading.Thread(target=microphone_worker, args=(commands,), daemon=True).start()
     else:
