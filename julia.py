@@ -77,7 +77,6 @@ def status() -> str:
         parts.append(f"load {os.getloadavg()[0]:.1f}")
     return "System status: " + ", ".join(parts) + "."
 
-
 def copy_to_clipboard(text: str) -> bool:
     wl_copy = shutil.which("wl-copy")
     if not wl_copy:
