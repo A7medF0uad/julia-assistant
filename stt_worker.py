@@ -5,6 +5,7 @@ Run once with --download while online to fetch the model.
 """
 import json
 import signal
+import signal
 import os
 import sys
 import wave
@@ -26,6 +27,7 @@ def load_wav(path: str) -> np.ndarray:
     return samples.astype(np.float32) / 32768.0
 
 
+signal.signal(signal.SIGINT, signal.SIG_IGN)  # Julia closes us herself
 signal.signal(signal.SIGINT, signal.SIG_IGN)  # Julia closes us herself
 for line in sys.stdin:
     try:

@@ -178,7 +178,7 @@ def warm_up() -> None:
 # Ways speech recognition may write her name. Add any you see after "You (voice):".
 NAMES = ("julia", "julie", "julio", "juliet", "julian", "juliya", "jullia", "julya",
          "julias", "yulia", "giulia", "jolia", "joolia", "julea","John","June","dummy",
-         "dumb","idiot","Joel","Julius","Julien","jewel","Juliette")
+         "dumb","idiot","Joel","Julius","Julien","jewel","Juliette","jul")
 
 
 def fix_name(text: str) -> str:
