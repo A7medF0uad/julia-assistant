@@ -327,6 +327,3 @@ restore window sessions or undo actions. The small AI model can be wrong.
 ## Status
 A personal project. The tests do not prove that microphone, lock, window, phone or recording
 features work on a particular machine.
-
-## License
-TODO: choose a license.
