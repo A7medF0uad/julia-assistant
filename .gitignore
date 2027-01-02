@@ -7,6 +7,7 @@ __pycache__/
 *.onnx.json
 .venv/
 .env
+.vscode
 # private data
 *.vcf
 .julia_*
